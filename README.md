@@ -2,6 +2,11 @@
 
 CodeHub 是 Windows 桌面排障助手。你可以在同一段对话中检查已选的 PostgreSQL、MySQL、Redis 和 SSH 资产。每次调用都有可核对的结果。开发和测试环境的单键 Redis 缓存失效需要你在桌面上确认。
 
+## 原理与架构
+
+- [工作原理](docs/how-it-works.md) 用一次配置发布排障说明模型如何调用工具、用户如何确认缓存失效，以及如何判断执行结果。
+- [系统架构](docs/architecture.md) 说明桌面界面、主进程、资产驱动和 MCP 的分工，以及凭据、模型数据和本地状态的流向。
+
 ## 启动
 
 Windows 11 x64 可以运行 `release/CodeHub Setup 0.1.0.exe`，或直接运行解包目录中的 `release/win-unpacked/CodeHub.exe`。这是本地未签名的首版构建。
