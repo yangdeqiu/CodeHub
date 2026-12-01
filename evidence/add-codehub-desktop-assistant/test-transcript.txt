@@ -1,0 +1,18 @@
+(node:57880) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+✔ 桌面闭环使用真实 IPC、SDK 和本机协议资产，确认和重试只执行一次 (23682.1145ms)
+ℹ MCP Inspector CLI 已从打包应用列举并调用已授权工具
+✔ 启动将丢失的审批租约作废并将未结案执行标记为未知 (34.0731ms)
+✔ Redis 驱动经 RESP 只返回登记字段，并区分 WATCH 冲突、已应用、明确拒绝和回包丢失 (97.1954ms)
+✔ SSH 驱动通过实际 SSH/SFTP 协议投影日志，错误指纹在认证前被拒绝 (33.8279ms)
+✔ SSH 等待握手时取消会实际关闭连接 (5.3554ms)
+✔ MySQL 协议夹具检验握手、拒绝登录和预处理参数 (53.8525ms)
+✔ PostgreSQL 真连接使用参数绑定，只返回登记列并拒绝错误凭据 (9363.2943ms)
+ℹ tests 7
+ℹ suites 0
+ℹ pass 7
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 24312.1692

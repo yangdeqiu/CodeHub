@@ -1,0 +1,48 @@
+{
+  "name": "codehub-desktop",
+  "version": "0.1.0",
+  "description": "面向开发和测试环境的桌面排障助手",
+  "author": "CodeHub",
+  "private": true,
+  "main": "dist/main/main.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.main.json && vite build",
+    "typecheck": "tsc -p tsconfig.main.json --noEmit && vue-tsc -p tsconfig.renderer.json --noEmit",
+    "start": "electron .",
+    "test": "npm run build && node --test tests/*.test.cjs",
+    "package:win": "npm run build && electron-builder --win nsis --x64"
+  },
+  "engines": { "node": ">=24" },
+  "dependencies": {
+    "@ai-sdk/openai-compatible": "3.0.97",
+    "@modelcontextprotocol/node": "2.1.2",
+    "@modelcontextprotocol/server": "2.4.0",
+    "ai": "7.0.186",
+    "mysql2": "3.26.0",
+    "pg": "8.23.1",
+    "redis": "5.11.0",
+    "ssh2": "1.17.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.4.0",
+    "@playwright/test": "1.65.1",
+    "@types/node": "^24.0.0",
+    "@types/pg": "^8.15.0",
+    "@types/ssh2": "^1.15.0",
+    "@vitejs/plugin-vue": "^6.0.0",
+    "electron": "44.11.6",
+    "electron-builder": "26.18.0",
+    "typescript": "5.9.3",
+    "vite": "^7.0.0",
+    "vue": "3.5.46",
+    "vue-tsc": "^3.2.0"
+  },
+  "build": {
+    "appId": "dev.codehub.desktop",
+    "productName": "CodeHub",
+    "directories": { "output": "release" },
+    "files": ["dist/**/*", "package.json"],
+    "win": { "target": "nsis", "signAndEditExecutable": false }
+  }
+}
