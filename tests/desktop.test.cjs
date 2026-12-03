@@ -78,7 +78,10 @@ function syntheticModel(scriptedReply) {
       }))}\n\n`)
       res.write(`data: ${JSON.stringify(frame({}, 'tool_calls'))}\n\n`)
     } else if (scripted) {
-      if (scripted.delta) res.write(`data: ${JSON.stringify(frame(scripted.delta))}\n\n`)
+      for (const delta of scripted.deltas ?? [scripted.delta]) {
+        if (delta) res.write(`data: ${JSON.stringify(frame(delta))}\n\n`)
+      }
+      if (scripted.waitBeforeFinish) await scripted.waitBeforeFinish
       const ending = scripted.streamError ? { error: { message: 'fixture stream error' } } : frame({}, scripted.finish ?? 'stop')
       res.write(`data: ${JSON.stringify(ending)}\n\n`)
     } else {
@@ -444,6 +447,130 @@ test('桌面闭环使用真实 IPC、SDK 和本机协议资产，确认和重试
   db.close()
   assert.ok(!JSON.stringify(stored).includes('integration-reader-password'))
   assert.ok(!JSON.stringify(stored).includes('integration-writer-password'))
+})
+
+test('桌面澄清建议仅在明确等候材料时出现，Tab 只填草稿', { timeout: 35_000 }, async t => {
+  const request = '请贴出完整的 SQL 原文。'
+  const draft = '请评估下面这条 SQL 的性能：'
+  const reply = `没有收到要评估的查询。${request}`
+  const answered = '已收到查询，这条语句直接返回常量。'
+  const errorRequest = '请贴出部署失败时的报错。'
+  const errorDraft = '请帮我定位下面这条部署报错：'
+  const frameMarker = '[[CODEHUB_USER_INPUT]]'
+  const frame = (quote, text) => `${frameMarker}${JSON.stringify({ request: quote, draft: text })}`
+  const releaseReply = Promise.withResolvers()
+  let metadataOnlyAttempts = 0
+  const model = syntheticModel((prompt, body) => {
+    if (!body.messages[0]?.content.startsWith('你是 CodeHub')) return
+    if (prompt.endsWith('这个 SQL 会有性能问题吗？')) {
+      const suffix = frame(request, draft)
+      return {
+        deltas: [reply, `\n${suffix.slice(0, 4)}`, suffix.slice(4, 24), `${suffix.slice(24)}\n`]
+          .map(content => ({ content })),
+        waitBeforeFinish: releaseReply.promise,
+      }
+    }
+    if (prompt.endsWith('这条查询兼容吗？')) {
+      return { delta: { content: `当前版本支持这条查询。\n${frame(request, draft)}` } }
+    }
+    if (prompt.endsWith('帮我解释输出为空的原因')) {
+      metadataOnlyAttempts += 1
+      if (metadataOnlyAttempts === 1) return { delta: { content: frame(request, draft) } }
+      if (metadataOnlyAttempts === 2) return { delta: { content: '[[CODEH' } }
+      return { delta: { content: '空结果说明没有数据匹配。' } }
+    }
+    if (prompt.endsWith('帮我排查这次部署失败')) {
+      return { delta: { content: `${errorRequest}\n${frame(errorRequest, errorDraft)}` } }
+    }
+    return { delta: { content: answered } }
+  })
+  model.setAssets({})
+  const port = await listen(model.server)
+  const profilePath = mkdtempSync(join(tmpdir(), 'codehub-input-suggestion-'))
+  let running
+  t.after(async () => {
+    releaseReply.resolve()
+    await running?.app.close().catch(() => {})
+    await model.close()
+    removeFixtureDirectory(profilePath, 'codehub-input-suggestion-')
+  })
+  running = await startApp(profilePath)
+  const { page } = running
+  const assets = await Promise.all(['澄清测试主库', '澄清测试辅库'].map((name, index) => result(page, 'saveAsset', {
+    config: {
+      kind: 'postgres', name, environment: 'test', host: '127.0.0.1', port: 5500 + index,
+      username: 'reader', database: 'fixture', tls: false,
+    },
+    secret: 'fixture-password',
+  })))
+  await result(page, 'saveModel', { baseURL: `http://127.0.0.1:${port}/v1`, model: 'fixture', apiKey: 'fixture-model-key' })
+  await page.reload()
+
+  const assetIds = assets.map(asset => asset.id)
+  const scope = assets.map(({ id, revision }) => ({ id, revision }))
+  const foreground = () => model.requests.filter(body => body.messages[0]?.content.startsWith('你是 CodeHub'))
+  const first = await result(page, 'start', { assetIds, prompt: '这个 SQL 会有性能问题吗？' })
+  const { runId, conversationId } = first
+  const turn = page.locator(`[data-run-id="${runId}"]`)
+  try {
+    await page.locator(`[data-conversation-id="${conversationId}"]`).click()
+    await expect(turn.getByText(reply, { exact: true })).toBeVisible()
+    await expect(turn).not.toContainText('CODEHUB_USER_INPUT')
+    await expect(page.getByText('按 Tab 采纳', { exact: true })).toHaveCount(0)
+  } finally {
+    releaseReply.resolve()
+  }
+
+  const completed = await untilHistory(page, runId, 'finished')
+  assert.equal(completed.status, 'completed')
+  assert.deepEqual(completed.suggestedInput, { text: draft, assets: scope })
+  const events = (await result(page, 'loadConversation', { conversationId })).events.map(update => update.event)
+  assert.equal(events.filter(event => event.kind === 'text').map(event => event.delta).join('').trim(), reply)
+  const db = new DatabaseSync(join(profilePath, 'codehub.sqlite'), { readOnly: true })
+  try {
+    const stored = db.prepare('SELECT answer FROM chat_turns WHERE run_id = ?').get(runId)
+    assert.equal(stored.answer.trim(), reply)
+  } finally {
+    db.close()
+  }
+
+  const composer = page.getByRole('textbox', { name: '排障问题' })
+  const secondary = page.getByRole('checkbox', { name: '选择资产 澄清测试辅库', exact: true })
+  await expect(composer).toHaveAttribute('placeholder', draft)
+  await expect(page.getByText('按 Tab 采纳', { exact: true })).toBeVisible()
+  await secondary.uncheck()
+  await expect(composer).toHaveAttribute('placeholder', '输入排障问题')
+  await secondary.check()
+  await expect(composer).toHaveAttribute('placeholder', draft)
+  await composer.press('Tab')
+  await expect(composer).toHaveValue(draft)
+  assert.equal(foreground().length, 1)
+  assert.ok(foreground()[0].messages[0].content.includes(frameMarker))
+  assert.equal((await chatHistory(page)).filter(event => event.kind === 'started').length, 1)
+
+  await composer.fill(`${draft}\nSELECT 1`)
+  await page.getByRole('button', { name: '发送', exact: true }).click()
+  await expect(page.locator('.chat-turn').last().getByText(answered, { exact: true })).toBeVisible()
+  await expect(composer).toHaveAttribute('placeholder', '输入排障问题')
+  assert.equal(foreground().length, 2)
+
+  for (const [prompt, visibleReply] of [
+    ['这条查询兼容吗？', '当前版本支持这条查询。'],
+    ['帮我解释输出为空的原因', '空结果说明没有数据匹配。'],
+  ]) {
+    const current = await result(page, 'start', { assetIds, conversationId, prompt })
+    const finish = await untilHistory(page, current.runId, 'finished')
+    assert.equal(finish.status, 'completed')
+    assert.equal(finish.suggestedInput, undefined)
+    await expect(page.locator(`[data-run-id="${current.runId}"]`).getByText(visibleReply, { exact: true })).toBeVisible()
+    await expect(composer).toHaveAttribute('placeholder', '输入排障问题')
+  }
+  assert.equal(foreground().length, 6)
+
+  const errorCase = await result(page, 'start', { assetIds, conversationId, prompt: '帮我排查这次部署失败' })
+  const errorFinished = await untilHistory(page, errorCase.runId, 'finished')
+  assert.deepEqual(errorFinished.suggestedInput, { text: errorDraft, assets: scope })
+  await expect(composer).toHaveAttribute('placeholder', errorDraft)
 })
 
 test('桌面直接统计 PostgreSQL 用户表总数，分区按父表计且遵守账号可见范围', {

@@ -162,9 +162,11 @@ const suggestedInput = computed(() => {
 
   const latest = runs.value.at(-1)?.timeline.at(-1)
   if (latest?.kind !== 'finished' || latest.status !== 'completed' || !latest.suggestedInput) return
-  const { text, assetId, assetRevision } = latest.suggestedInput
-  if (matchesSelection([assetId]) && props.assets.some(asset => asset.id === assetId && asset.revision === assetRevision)) {
-    return text
+  const suggestion = latest.suggestedInput
+  const assets = 'assets' in suggestion ? suggestion.assets : [{ id: suggestion.assetId, revision: suggestion.assetRevision }]
+  if (matchesSelection(assets.map(asset => asset.id))
+    && assets.every(expected => props.assets.some(asset => asset.id === expected.id && asset.revision === expected.revision))) {
+    return suggestion.text
   }
 })
 

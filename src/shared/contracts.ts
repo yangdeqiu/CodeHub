@@ -110,7 +110,10 @@ export type ApprovalCard = {
   expiresAt: number
 }
 export type WriteStatus = 'approved' | 'rejected' | 'stale' | 'succeeded' | 'unknown' | 'failed'
-export type SuggestedInput = { text: string; assetId: string; assetRevision: number }
+export type SuggestedInput = { text: string } & (
+  | { assetId: string; assetRevision: number }
+  | { assets: Array<Pick<Asset, 'id' | 'revision'>> }
+)
 export type ChatEvent =
   | { runId: string; kind: 'started'; prompt: string; assets: string[]; resumedFrom?: string }
   | { runId: string; kind: 'text'; delta: string; step?: number }

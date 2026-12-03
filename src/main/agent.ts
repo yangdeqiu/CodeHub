@@ -6,6 +6,7 @@ import type { Asset, ChatEvent, ChatUpdate, Evidence, Projection, StartedRun, St
 import { invalidateTool, isWorkbenchReadTool, postgresTableRowsTool, sqlReadLimits, workbenchReadTools } from '../shared/tools'
 import { OperationError, publicMessage } from './errors'
 import { ConversationContext } from './conversation-context'
+import { inputSuggestionInstruction, InputSuggestionText, stripInputSuggestion } from './input-suggestion'
 import type { LlmRequestLog } from './llm-request-log'
 import { createChatModel, MAX_MODEL_OUTPUT_TOKENS, MODEL_STEP_TIMEOUT_MS } from './model'
 import { postgresRankTool, resolveRankScope, savedRankGoal, suggestDiskRanking } from './rank-intent'
@@ -35,6 +36,7 @@ const system = [
   '执行前检查剩余工具次数和工具限制。读取完整清单时按确定顺序分页，查到明确尾页或用总数核对。命令被拒时按失败原因改计划，避免在预算不足时逐项尝试。',
   '只有用户明确要求且证据支持时才提出缓存失效。拒绝、过期或未知的操作不要再次提出。',
   '把失效事务应答和回填时读到的缓存状态分别解释。未知结果不能由当前键状态推断为成功。',
+  inputSuggestionInstruction,
 ].join('\n')
 
 type ModelStepRequest = {
@@ -203,12 +205,17 @@ export class Agent {
       const attemptSignal = AbortSignal.any([signal, timeout, controller.signal])
       // 为每个模型步骤保留独立的文本编号，避免把失败尝试的片段拼到重试答复里。
       const textStep = (step - 1) * (maxModelRetries + 1) + attempt + 1
+      const suggestion = new InputSuggestionText()
       const reply = new ModelReplyText()
       let text = ''
       const publish = (delta: string) => {
         if (!delta) return
         text += delta
         this.notify({ conversationId, turn, seq: null, event: { runId, kind: 'text', step: textStep, delta } })
+      }
+      const flushReply = () => {
+        publish(reply.push(suggestion.flush()))
+        publish(reply.flush())
       }
       try {
         const response = streamText({
@@ -217,16 +224,22 @@ export class Agent {
         })
         for await (const part of response.fullStream) {
           if (part.type === 'error') throw part.error
-          if (part.type === 'text-delta') publish(reply.push(part.text))
+          if (part.type === 'text-delta') publish(reply.push(suggestion.push(part.text)))
         }
         attemptSignal.throwIfAborted()
         const [calls, finishReason] = await Promise.all([response.toolCalls, response.finishReason])
         if (finishReason === 'error' || finishReason === 'interrupted') throw new OperationError(modelErrorMessage)
         // SDK 可能替无效调用生成工具错误，这里保留调用消息，由工作台统一返回结果。
-        const messages = calls.length ? (await response.response).messages.filter(message => message.role === 'assistant') : []
+        const messages = calls.length
+          ? (await response.response).messages.filter(message => message.role === 'assistant').map(message => ({
+            ...message,
+            content: typeof message.content === 'string' ? stripInputSuggestion(message.content)
+              : message.content.map(part => part.type === 'text' ? { ...part, text: stripInputSuggestion(part.text) } : part)
+                .filter(part => part.type !== 'text' || part.text !== ''),
+          })) : []
         attemptSignal.throwIfAborted()
-        publish(reply.flush())
-        return { calls, finishReason, messages, text, invalidToolText: reply.invalidToolText }
+        flushReply()
+        return { calls, finishReason, messages, text, invalidToolText: reply.invalidToolText, draft: suggestion.draftFor(text) }
       } catch {
         controller.abort()
         if (signal.aborted || run.hasPendingSteer()) return
@@ -234,7 +247,7 @@ export class Agent {
           throw new OperationError(timeout.aborted ? '等待模型回复超时' : modelErrorMessage)
         }
       } finally {
-        publish(reply.flush())
+        flushReply()
         if (text) this.emit({ runId, kind: 'text', step: textStep, delta: text })
       }
       await delay(modelRetryDelayMs * 2 ** attempt, undefined, { signal })
@@ -251,6 +264,7 @@ export class Agent {
     const revisions = assets.map(({ id, revision }) => ({ id, revision }))
     const scope: ToolScope = { principal: { kind: 'chat', runId }, assets: new Map(revisions.map(asset => [asset.id, asset])) }
     let finalText: string | undefined
+    let nextInputDraft: string | undefined
     let used = 0
     const availableQueries = () => maxCalls - used
     const takeQuery = () => {
@@ -394,6 +408,7 @@ export class Agent {
             break
           }
           finalText = stepText
+          nextInputDraft = response.draft
           break
         }
         if (calls.length === 0 && finishReason === 'length' && stepText.trim()) {
@@ -501,10 +516,14 @@ export class Agent {
       }
       const rankIncomplete = [...rankReads.values()].some(({ evidence }) => !evidence.ok)
       const status = signal.aborted ? 'cancelled' : rankIncomplete ? 'failed' : 'completed'
-      const learnMemory = status === 'completed' && this.store.modelProfile() === profileId && this.store.memory.allowed(profileId)
+      const currentProfile = status === 'completed' && this.store.modelProfile() === profileId
+      const learnMemory = currentProfile && this.store.memory.allowed(profileId)
+      const suggestedInput = currentProfile && nextInputDraft && scopeIsCurrent() && this.modelMatches(resolvedIdentity)
+        ? { text: nextInputDraft, assets: revisions } : undefined
       this.notify(this.store.conversations.finish({
         runId, kind: 'finished', status,
         ...(status === 'failed' && { message: '精确计数未完成，已保留覆盖证据。' }),
+        ...(status === 'completed' && suggestedInput && { suggestedInput }),
       }, finalText ?? '', learnMemory))
     } catch (error) {
       this.notify(this.store.conversations.finish({
