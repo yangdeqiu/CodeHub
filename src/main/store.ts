@@ -3,11 +3,13 @@ import { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import { assetConfig, modelConfig } from '../shared/contracts'
 import type {
-  Asset, AssetConfig, AssetInput, AuditItem, ChatEvent, Grant, GrantInput, ModelInput, ModelSettings,
+  Asset, AssetConfig, AssetInput, AuditItem, ChatEvent, ChatUpdate, Grant, GrantInput, ModelInput, ModelSettings,
 } from '../shared/contracts'
 import { invalidateTool } from '../shared/tools'
+import { ConversationStore } from './conversation-store'
 import type { ResolvedAsset } from './drivers'
 import { OperationError } from './errors'
+import { MemoryStore } from './memory-store'
 
 export type AssetRevision = { id: string; revision: number }
 type SecretBox = {
@@ -20,21 +22,29 @@ const storedAssetRow = z.object({
   secret: z.string().nullable(), writeSecret: z.string().nullable(), passphrase: z.string().nullable(),
 })
 const storedGrantRow = z.object({ id: z.uuid(), name: z.string(), assets: z.string() })
-const revisions = z.array(z.object({ id: z.uuid(), revision: z.number().int() }))
+const revisions = z.array(z.object({ id: z.uuid(), revision: z.number().int(), databaseScope: z.literal(true).optional() }))
+const storedSqlConfig = z.looseObject({ kind: z.enum(['postgres', 'mysql']) })
 const auditRow = z.object({
   id: z.uuid(), at: z.number(), source: z.string(), tool: z.string(),
   assetName: z.string(), status: z.string(), durationMs: z.number(),
 })
 const approvalRecoveryRow = z.object({ id: z.uuid(), runId: z.uuid(), state: z.enum(['pending', 'executing']) })
-const modelRow = z.object({ baseURL: z.string(), model: z.string(), apiKey: z.string() })
+const modelRow = z.object({ baseURL: z.string(), model: z.string(), apiKey: z.string(), profileId: z.uuid().optional() })
 
 function parseStoredAsset(input: unknown): StoredAsset {
   const row = storedAssetRow.parse(input)
+  let config: unknown = JSON.parse(row.config)
+  const sql = storedSqlConfig.safeParse(config)
+  if (sql.success) {
+    // 旧版本把查询范围存在连接配置里，读取时兼容旧记录，保存时使用新结构。
+    const { schemaName, table, filterColumn, resultColumn, ...connection } = sql.data
+    config = connection
+  }
   return {
     asset: {
       id: row.id,
       revision: row.revision,
-      config: assetConfig.parse(JSON.parse(row.config)),
+      config: assetConfig.parse(config),
       hasSecret: row.secret !== null,
       hasWriteSecret: row.writeSecret !== null,
     },
@@ -57,6 +67,21 @@ function tokenDigest(token: string): string {
   return createHash('sha256').update(token).digest('hex')
 }
 
+function isSqlAsset(asset: Asset): boolean {
+  return asset.config.kind === 'postgres' || asset.config.kind === 'mysql'
+}
+
+function normalizeModel(input: ModelInput): ModelInput {
+  const parsed = modelConfig.parse(input)
+  const url = new URL(parsed.baseURL)
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+  if (!((url.protocol === 'https:') || (url.protocol === 'http:' && loopback))
+    || url.username || url.password || url.search || url.hash) {
+    throw new OperationError('模型地址须使用 HTTPS，回环调试可用 HTTP，地址中请勿含凭据')
+  }
+  return { ...parsed, baseURL: url.href.replace(/\/+$/, '') }
+}
+
 export function eligibleCache(config: AssetConfig): boolean {
   return config.kind === 'redis' && config.environment !== 'production'
     && config.writeUsername !== '' && config.writeUsername !== 'default' && config.writeUsername !== config.username
@@ -65,6 +90,8 @@ export function eligibleCache(config: AssetConfig): boolean {
 
 export class Store {
   private readonly db: DatabaseSync
+  readonly conversations: ConversationStore
+  readonly memory: MemoryStore
 
   constructor(path: string, private readonly box: SecretBox) {
     this.db = new DatabaseSync(path)
@@ -88,6 +115,14 @@ export class Store {
         tool TEXT NOT NULL, assetName TEXT NOT NULL, status TEXT NOT NULL, durationMs INTEGER NOT NULL
       );
     `)
+    this.conversations = new ConversationStore(this.db)
+    this.memory = new MemoryStore(this.db)
+    const model = this.storedModel()
+    if (model) {
+      const profileId = model.profileId ?? randomUUID()
+      if (!model.profileId) this.setSetting('model', JSON.stringify({ ...model, profileId }))
+      this.memory.allowed(profileId)
+    }
   }
 
   close(): void {
@@ -185,27 +220,42 @@ export class Store {
     return model ? { baseURL: model.baseURL, model: model.model, hasApiKey: true } : null
   }
 
-  async saveModel(input: ModelInput): Promise<ModelSettings> {
-    const parsed = modelConfig.parse(input)
-    const url = new URL(parsed.baseURL)
-    const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
-    if (!((url.protocol === 'https:') || (url.protocol === 'http:' && loopback))
-      || url.username || url.password || url.search || url.hash) {
-      throw new OperationError('模型地址须使用 HTTPS，回环调试可用 HTTP，地址中请勿含凭据')
-    }
-    const baseURL = url.href.replace(/\/+$/, '')
-    const before = this.storedModel()
-    const apiKey = parsed.apiKey ? await this.box.seal(parsed.apiKey)
-      : (before?.baseURL === baseURL ? before.apiKey : undefined)
-    if (!apiKey) throw new OperationError('请为此模型地址输入 API Key')
-    this.setSetting('model', JSON.stringify({ baseURL, model: parsed.model, apiKey }))
-    return { baseURL, model: parsed.model, hasApiKey: true }
+  modelProfile(): string | undefined {
+    return this.storedModel()?.profileId
   }
 
-  async resolveModel(): Promise<Required<ModelInput>> {
+  async saveModel(input: ModelInput): Promise<ModelSettings> {
+    const { baseURL, model, apiKey: suppliedKey } = normalizeModel(input)
+    const before = this.storedModel()
+    const apiKey = suppliedKey ? await this.box.seal(suppliedKey)
+      : (before?.baseURL === baseURL ? before.apiKey : undefined)
+    if (!apiKey) throw new OperationError('请为此模型地址输入 API Key')
+    const profileId = !suppliedKey && before?.profileId ? before.profileId : randomUUID()
+    this.setSetting('model', JSON.stringify({ baseURL, model, apiKey, profileId }))
+    this.memory.allowed(profileId)
+    return { baseURL, model, hasApiKey: true }
+  }
+
+  async resolveModelDraft(input: ModelInput): Promise<Required<ModelInput>> {
+    const { baseURL, model, apiKey } = normalizeModel(input)
+    if (apiKey) return { baseURL, model, apiKey }
+    const saved = this.storedModel()
+    if (saved?.baseURL !== baseURL) throw new OperationError('请为此模型地址输入 API Key')
+    return { baseURL, model, apiKey: await this.box.open(saved.apiKey) }
+  }
+
+  async resolveModel(): Promise<Required<ModelInput> & { profileId: string }> {
     const model = this.storedModel()
-    if (!model) throw new OperationError('请先配置支持工具调用的模型')
-    return { ...model, apiKey: await this.box.open(model.apiKey) }
+    if (!model?.profileId) throw new OperationError('请先配置支持工具调用的模型')
+    return { ...model, profileId: model.profileId, apiKey: await this.box.open(model.apiKey) }
+  }
+
+  getLlmLogging(): boolean {
+    return this.setting('llmLogging') === 'true'
+  }
+
+  setLlmLogging(enabled: boolean): void {
+    this.setSetting('llmLogging', String(enabled))
   }
 
   getMcpPreference(): { enabled: boolean; port: number } {
@@ -218,10 +268,20 @@ export class Store {
     this.setSetting('mcp', JSON.stringify({ enabled, port }))
   }
 
+  private grantedAssets(serialized: string): Asset[] {
+    return revisions.parse(JSON.parse(serialized)).flatMap(ref => {
+      const asset = this.getAsset(ref.id)
+      if (!asset || asset.revision !== ref.revision) return []
+      // 旧令牌只授权过固定 SQL 查询，库级查询需要重新授权。
+      if (isSqlAsset(asset) && !ref.databaseScope) return []
+      return [asset]
+    })
+  }
+
   listGrants(): Grant[] {
     return this.db.prepare('SELECT id, name, assets FROM grants ORDER BY rowid').all().map(raw => {
       const row = storedGrantRow.parse(raw)
-      return { id: row.id, name: row.name, assetIds: revisions.parse(JSON.parse(row.assets)).map(asset => asset.id) }
+      return { id: row.id, name: row.name, assetIds: this.grantedAssets(row.assets).map(asset => asset.id) }
     })
   }
 
@@ -230,7 +290,7 @@ export class Store {
     const assets = assetIds.map(id => {
       const asset = this.getAsset(id)
       if (!asset) throw new OperationError('部分资产已不存在，请重新选择')
-      return { id, revision: asset.revision }
+      return { id, revision: asset.revision, ...(isSqlAsset(asset) ? { databaseScope: true } : {}) }
     })
     const grant = { id: randomUUID(), name: input.name, assetIds }
     const token = randomBytes(32).toString('base64url')
@@ -247,11 +307,7 @@ export class Store {
     const raw = this.db.prepare('SELECT id, name, assets FROM grants WHERE tokenHash = ?').get(tokenDigest(token))
     if (!raw) return null
     const row = storedGrantRow.parse(raw)
-    const assets = revisions.parse(JSON.parse(row.assets)).flatMap(ref => {
-      const asset = this.getAsset(ref.id)
-      return asset?.revision === ref.revision ? [asset] : []
-    })
-    return { clientId: row.id, assets }
+    return { clientId: row.id, assets: this.grantedAssets(row.assets) }
   }
 
   hasGrant(id: string): boolean {
@@ -275,19 +331,20 @@ export class Store {
     event: Extract<ChatEvent, { kind: 'write' }>,
     item: Omit<AuditItem, 'at'>,
     from?: 'pending' | 'executing',
-  ): void {
-    this.transaction(() => {
+  ): ChatUpdate | null {
+    return this.transaction(() => {
       if (from && event.status !== 'approved') this.finishApproval(event.id, from, event.status)
       this.audit(item)
-      this.recordHistory(event)
+      return this.conversations.append(event)
     })
   }
 
-  private transaction(run: () => void): void {
+  private transaction<T>(run: () => T): T {
     this.db.exec('BEGIN IMMEDIATE')
     try {
-      run()
+      const result = run()
       this.db.exec('COMMIT')
+      return result
     } catch (error) {
       this.db.exec('ROLLBACK')
       throw error
@@ -298,13 +355,7 @@ export class Store {
     this.transaction(() => {
       const rows = this.db.prepare("SELECT id, runId, state FROM approvals WHERE state IN ('pending', 'executing')")
         .all().map(row => approvalRecoveryRow.parse(row))
-      const unfinished = new Set(rows.map(row => row.runId))
-      const assetNames = new Map<string, string>()
-      for (const event of this.history()) {
-        if (event.kind === 'started') unfinished.add(event.runId)
-        if (event.kind === 'finished') unfinished.delete(event.runId)
-        if (event.kind === 'approval') assetNames.set(event.card.id, event.card.assetName)
-      }
+      const assetNames = this.conversations.approvalAssetNames()
       for (const row of rows) {
         const status = row.state === 'pending' ? 'stale' : 'unknown'
         this.finishApproval(row.id, row.state, status)
@@ -312,25 +363,13 @@ export class Store {
           id: randomUUID(), source: '重启恢复', tool: invalidateTool.name,
           assetName: assetNames.get(row.id) ?? '历史资产', status, durationMs: 0,
         })
-        this.recordHistory({
+        this.conversations.append({
           runId: row.runId, kind: 'write', id: row.id, status,
           message: status === 'unknown' ? '上次执行结果未知。请重新只读检查当前缓存。' : '应用重启，旧预览已失效。',
         })
       }
-      for (const runId of unfinished) {
-        this.recordHistory({ runId, kind: 'finished', status: 'cancelled', message: '应用重启，上一轮排障已结束。' })
-      }
+      this.conversations.recoverInterrupted()
     })
-  }
-
-  recordHistory(event: ChatEvent): void {
-    const { lastInsertRowid } = this.db.prepare('INSERT INTO chat_events (event) VALUES (?)').run(JSON.stringify(event))
-    this.db.prepare('DELETE FROM chat_events WHERE seq <= ?').run(Number(lastInsertRowid) - 400)
-  }
-
-  history(): ChatEvent[] {
-    return this.db.prepare('SELECT event FROM chat_events ORDER BY seq').all()
-      .flatMap(row => typeof row.event === 'string' ? [JSON.parse(row.event)] : [])
   }
 
   audit(item: Omit<AuditItem, 'at'>): void {

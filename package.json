@@ -1,6 +1,6 @@
 {
   "name": "codehub-desktop",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "面向开发和测试环境的桌面排障助手",
   "author": "CodeHub",
   "private": true,
@@ -18,7 +18,9 @@
     "@modelcontextprotocol/node": "2.1.2",
     "@modelcontextprotocol/server": "2.4.0",
     "ai": "7.0.186",
+    "marked": "18.3.0",
     "mysql2": "3.26.0",
+    "node-sql-parser": "5.4.0",
     "pg": "8.23.1",
     "redis": "5.11.0",
     "ssh2": "1.17.0",

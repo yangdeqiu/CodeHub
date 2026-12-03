@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict')
 const { test } = require('node:test')
 const mysql = require('mysql2')
-const { checkConnection, readSql } = require('../dist/main/drivers.js')
+const { checkConnection, readSql, readSqlQuery } = require('../dist/main/drivers.js')
 
 const characterSet = mysql.Charsets.UTF8MB4_GENERAL_CI
 const statementId = 9
@@ -31,15 +31,15 @@ function columnPacket(name) {
   return Buffer.concat([...fields, details])
 }
 
-function prepareOneParameter(connection) {
+function prepareOneParameter(connection, columns) {
   const header = Buffer.alloc(12)
   header.writeUInt32LE(statementId, 1)
-  header.writeUInt16LE(1, 5)
+  header.writeUInt16LE(columns.length, 5)
   header.writeUInt16LE(1, 7)
   writePacket(connection, header)
   writePacket(connection, columnPacket('?'))
   connection.writeEof()
-  writePacket(connection, columnPacket('value'))
+  for (const name of columns) writePacket(connection, columnPacket(name))
   connection.writeEof()
 }
 
@@ -47,6 +47,7 @@ test('MySQL 协议夹具检验握手、拒绝登录和预处理参数', { timeou
   const commands = []
   const sockets = new Set()
   const server = mysql.createServer(connection => {
+    let entries
     const socket = connection.stream
     sockets.add(socket)
     socket.on('close', () => sockets.delete(socket))
@@ -75,16 +76,25 @@ test('MySQL 协议夹具检验握手、拒绝登录和预处理参数', { timeou
       connection.sequenceId = 0
     })
     connection.on('stmt_prepare', sql => {
+      // mysql2 的模拟服务器把文本 SET 也转交给这个事件，真实服务端返回普通 OK。
+      if (sql === 'SET SESSION max_execution_time = 5000') {
+        commands.push(['query', sql])
+        connection.writeOk()
+        connection.sequenceId = 0
+        return
+      }
       commands.push(['prepare', sql])
-      prepareOneParameter(connection)
+      entries = sql.includes('release_version') ? [['release_version', '2'], ['service', 'fleet']]
+        : sql.includes('table_count') ? [['table_count', '1']] : [['value', '2']]
+      prepareOneParameter(connection, entries.map(([name]) => name))
       connection.sequenceId = 0
     })
     connection.on('stmt_execute', (id, _flags, _iterationCount, values) => {
       commands.push(['execute', id, values])
-      writePacket(connection, Buffer.from([1]))
-      writePacket(connection, columnPacket('value'))
+      writePacket(connection, Buffer.from([entries.length]))
+      for (const [name] of entries) writePacket(connection, columnPacket(name))
       connection.writeEof()
-      connection.writeBinaryRow(['2'])
+      connection.writeBinaryRow(entries.map(([, value]) => value))
       connection.writeEof()
       connection.sequenceId = 0
     })
@@ -102,21 +112,43 @@ test('MySQL 协议夹具检验握手、拒绝登录和预处理参数', { timeou
   })
   const config = {
     kind: 'mysql', name: 'MySQL 协议夹具', environment: 'test', host: '127.0.0.1', port, tls: false,
-    username: 'reader', database: 'fixture', table: 'releases', filterColumn: 'service', resultColumn: 'version',
+    username: 'reader', database: 'fixture',
   }
   const asset = { id: 'asset', revision: 1, config, secret: 'fixture-password' }
   const signal = new AbortController().signal
   await checkConnection(asset, signal)
   const filter = "Fleet's test"
-  assert.deepEqual(await readSql(asset, filter, signal), { rows: [{ value: '2' }], truncated: false })
+  const lookup = { table: 'releases', filterColumn: 'service', resultColumn: 'version', value: filter }
+  assert.deepEqual(await readSql(asset, lookup, signal), { rows: [{ value: '2' }], truncated: false })
+  await assert.rejects(readSql(asset, { ...lookup, schemaName: 'other_db' }, signal), /请省略 Schema/)
   await assert.rejects(checkConnection({ ...asset, config: { ...config, username: 'denied' } }, signal), /账号认证失败/)
   assert.deepEqual(commands.slice(0, 4), [
     ['auth', 'reader', 'fixture'], ['ping'], ['auth', 'reader', 'fixture'], ['query', 'START TRANSACTION READ ONLY'],
   ])
   assert.equal(commands[4][0], 'prepare')
-  assert.match(commands[4][1], /FROM `releases` WHERE `service` = \? LIMIT 100$/)
+  assert.match(commands[4][1], /FROM `fixture`\.`releases` WHERE `service` = \? LIMIT \d+$/)
   assert.ok(!commands[4][1].includes(filter))
   assert.deepEqual(commands.slice(5), [
     ['execute', statementId, [filter]], ['query', 'ROLLBACK'], ['auth', 'denied', 'fixture'],
   ])
+
+  const query = (sql, params) => readSqlQuery(asset, { sql, params }, signal)
+  const commandOffset = commands.length
+  const release = await query('SELECT version AS release_version, service FROM releases WHERE service = ?', [filter])
+  assert.deepEqual(release, { columns: ['release_version', 'service'], rows: [['2', 'fleet']], truncated: false })
+  const queryCommands = commands.slice(commandOffset)
+  assert.deepEqual(queryCommands.slice(0, 3), [
+    ['auth', 'reader', 'fixture'], ['query', 'SET SESSION max_execution_time = 5000'], ['query', 'START TRANSACTION READ ONLY'],
+  ])
+  assert.equal(queryCommands[3][0], 'prepare')
+  assert.match(queryCommands[3][1], /WHERE service = \?\s+LIMIT 101$/i)
+  assert.ok(!queryCommands[3][1].includes(filter))
+  assert.deepEqual(queryCommands.slice(4), [['execute', statementId, [filter]], ['query', 'ROLLBACK']])
+
+  const metadataOffset = commands.length
+  const count = await query('SELECT COUNT(*) AS table_count FROM information_schema.tables WHERE table_type = ?', ['BASE TABLE'])
+  assert.deepEqual(count, { columns: ['table_count'], rows: [['1']], truncated: false })
+  const metadata = commands.slice(metadataOffset).find(command => command[0] === 'prepare')[1]
+  assert.match(metadata, /table_schema.*DATABASE\(\)/i)
+  await assert.rejects(query('SELECT version FROM another_database.releases WHERE service = ?', [filter]))
 })

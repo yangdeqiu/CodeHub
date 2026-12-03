@@ -55,12 +55,27 @@ async function postgresFixture(pgBin = process.env.CODEHUB_PG_BIN) {
       CREATE TABLE ${table} (${filterColumn} text NOT NULL, ${resultColumn} text NOT NULL, internal text NOT NULL);
       INSERT INTO ${table} VALUES ('fleet', '2', 'fixture-secret'), ('fleet''s test', '3', 'fixture-secret'), ('other', '9', 'fixture-secret');
       GRANT SELECT (${filterColumn}, ${resultColumn}) ON ${table} TO ${username};
+      CREATE SCHEMA ops;
+      CREATE TABLE ops.release_checks (service text NOT NULL, status text NOT NULL);
+      INSERT INTO ops.release_checks VALUES ('fleet', 'healthy');
+      INSERT INTO ops.release_checks
+        SELECT 'exact-100', 'OK' FROM generate_series(1, 100)
+        UNION ALL
+        SELECT 'more-than-100', 'OK' FROM generate_series(1, 150)
+        UNION ALL
+        SELECT 'wide-results', repeat('x', 128) FROM generate_series(1, 150)
+        UNION ALL
+        SELECT 'many-empty-results', '' FROM generate_series(1, 1500);
+      GRANT USAGE ON SCHEMA ops TO ${username};
+      GRANT SELECT ON ops.release_checks TO ${username};
     `
-    await run('psql', [
-      '-X', '-h', '127.0.0.1', '-p', String(port), '-U', 'postgres', '-d', database,
-      '-v', 'ON_ERROR_STOP=1', '-c', adminSql,
+    const runAdminSql = (sql, databaseName = database) => run('psql', [
+      '-X', '-h', '127.0.0.1', '-p', String(port), '-U', 'postgres', '-d', databaseName,
+      '-v', 'ON_ERROR_STOP=1', '-c', sql,
     ], { ...process.env, PGPASSWORD: adminPassword })
-    return { port, username, database, password, table, schemaName, filterColumn, resultColumn, close }
+    await runAdminSql(adminSql)
+    const fixture = { port, username, database, password, table, schemaName, filterColumn, resultColumn, close }
+    return Object.defineProperty(fixture, 'runAdminSql', { value: runAdminSql })
   } catch (error) {
     const log = existsSync(logFile) ? await readFile(logFile, 'utf8') : ''
     await close()

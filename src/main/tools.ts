@@ -1,16 +1,25 @@
 import { randomUUID } from 'node:crypto'
-import type { Asset, ApprovalCard, Evidence, Projection, WriteStatus } from '../shared/contracts'
-import { invalidateTool, readTools } from '../shared/tools'
-import type { ReadToolName } from '../shared/tools'
-import { openWatchedRedis, readRedis, readSql, readSsh, RedisCommitRejected } from './drivers'
-import type { WatchedRedis } from './drivers'
-import { OperationError, publicMessage } from './errors'
+import { ZodError } from 'zod'
+import type { Asset, ApprovalCard, ChatUpdate, Evidence, Projection, WriteStatus } from '../shared/contracts'
+import { invalidateTool, postgresTableRowsTool, readTools, sqlReadTool, workbenchReadTools } from '../shared/tools'
+import type { WorkbenchReadToolName } from '../shared/tools'
+import { openWatchedRedis, rankPostgresTables, readRedis, readSql, readSqlQuery, readSsh, RedisCommitRejected } from './drivers'
+import type { ResolvedAsset, WatchedRedis } from './drivers'
+import { OperationError, publicMessage, SqlReadRejected } from './errors'
+import { postgresRankTool } from './rank-intent'
+import type { SavedRankGoal } from './rank-intent'
+import type { RankOutcome, RankRequest } from './postgres-ranking'
 import { eligibleCache, Store } from './store'
 import type { AssetRevision } from './store'
 
 export type ToolScope = {
   assets: ReadonlyMap<string, AssetRevision>
   principal: { kind: 'chat'; runId: string } | { kind: 'mcp'; clientId: string }
+}
+type RankBudget = { remainingQueries: number; remainingMs: number; shouldYield?: () => boolean }
+
+export function postgresRankBudget(shouldYield: () => boolean): RankBudget {
+  return { remainingQueries: 24, remainingMs: 30_000, shouldYield }
 }
 type WriteResult = { status: 'rejected' | 'stale' | 'succeeded' | 'unknown' | 'failed'; message: string }
 type Preview = {
@@ -48,24 +57,48 @@ export class Tools {
     return asset
   }
 
-  async read(scope: ToolScope, name: ReadToolName, input: unknown, signal: AbortSignal): Promise<Evidence> {
+  async read(scope: ToolScope, name: WorkbenchReadToolName, input: unknown, signal: AbortSignal, budget?: RankBudget): Promise<Evidence> {
     const id = randomUUID()
     const started = Date.now()
     const source = scope.principal.kind === 'chat' ? '聊天' : 'MCP'
-    const accessSignal = AbortSignal.any([signal, AbortSignal.timeout(8000)])
+    const accessSignal = name === postgresTableRowsTool.name ? signal : AbortSignal.any([signal, AbortSignal.timeout(8000)])
     let asset: Asset | undefined
     let data: Projection
     let ok = false
     try {
-      const args = readTools[name].inputSchema.parse(input)
-      asset = this.asset(scope, args.assetId, readTools[name].kinds)
+      if (name === sqlReadTool.name && scope.principal.kind !== 'chat') throw new OperationError('通用 SQL 仅在工作台可用')
+      if (name === postgresTableRowsTool.name && scope.principal.kind !== 'chat') {
+        throw new OperationError('精确表行数仅在工作台可用')
+      }
+      const entry = workbenchReadTools[name]
+      const args = entry.inputSchema.parse(input)
+      asset = this.asset(scope, args.assetId, entry.kinds)
       checkSignal(accessSignal)
       const resolved = await this.store.resolveAsset(asset)
       this.assertPrincipal(scope)
       checkSignal(accessSignal)
+      let complete = true
       switch (name) {
+        case 'sql_read':
+          data = await readSqlQuery(resolved, sqlReadTool.inputSchema.parse(input), accessSignal)
+          break
+        case 'postgres_table_row_counts': {
+          if (!budget) throw new OperationError('精确表行数需要本轮数据库额度')
+          const { schemaName, tableScope, order, limit } = postgresTableRowsTool.inputSchema.parse(input)
+          const outcome = await this.readPostgresCounts(scope, resolved, { schema: schemaName ?? undefined, top: limit, tableScope, order },
+            budget, accessSignal)
+          complete = outcome.kind === 'complete'
+          const scopeData = {
+            schemaName, tableScope, order, limit, tieBreak: 'schema_asc_then_table_asc',
+            queries: outcome.queries, matchedTableCount: outcome.expected,
+          }
+          data = outcome.kind === 'complete'
+            ? { ...scopeData, complete: true, counts: outcome.top }
+            : { ...scopeData, complete: false, countedTableCount: outcome.counted, error: outcome.reason }
+          break
+        }
         case 'sql_query_profile':
-          data = await readSql(resolved, readTools.sql_query_profile.inputSchema.parse(input).value, accessSignal)
+          data = await readSql(resolved, readTools.sql_query_profile.inputSchema.parse(input), accessSignal)
           break
         case 'redis_inspect_key':
           data = await readRedis(resolved, accessSignal)
@@ -74,11 +107,18 @@ export class Tools {
           data = await readSsh(resolved, accessSignal)
           break
       }
-      this.asset(scope, args.assetId, readTools[name].kinds)
-      checkSignal(accessSignal)
-      ok = true
+      this.asset(scope, args.assetId, entry.kinds)
+      if (complete) checkSignal(accessSignal)
+      ok = complete
     } catch (error) {
-      data = { error: accessSignal.aborted ? '操作已取消或超时' : publicMessage(error, '连接或读取失败，请核对资产设置') }
+      const message = accessSignal.aborted ? '操作已取消或超时' : publicMessage(error, '连接或读取失败，请核对资产设置')
+      data = { error: message }
+      if (name === sqlReadTool.name) {
+        const reason = error instanceof SqlReadRejected ? error.reason
+          : accessSignal.aborted || message === '连接或操作超时' ? 'access-timeout'
+            : error instanceof ZodError ? 'invalid-input' : 'execution-failed'
+        data = { error: message, reason }
+      }
     }
     const assetName = asset?.config.name ?? '未授权资产'
     const durationMs = Date.now() - started
@@ -86,12 +126,69 @@ export class Tools {
     return { id, tool: name, assetName, environment: asset?.config.environment ?? null, ok, durationMs, data }
   }
 
+  private async readPostgresCounts(scope: ToolScope, asset: ResolvedAsset, request: RankRequest, budget: RankBudget,
+    signal: AbortSignal): Promise<RankOutcome> {
+    if (budget.remainingMs <= 0 || budget.remainingQueries <= 0) {
+      return {
+        kind: 'incomplete', expected: null, counted: 0, queries: 0,
+        reason: budget.remainingMs <= 0 ? '精确计数已用完本轮数据库总时限' : '精确计数已用完本轮数据库查询次数',
+      }
+    }
+    const started = performance.now()
+    try {
+      // Agent 串行执行工具。此额度由同一段中的精确计数共享，防止多个范围重复占满数据库。
+      return await rankPostgresTables(asset, request, {
+        signal, timeoutMs: budget.remainingMs, shouldYield: budget.shouldYield,
+        takeQuery: () => {
+          this.asset(scope, asset.id, ['postgres'])
+          if (budget.remainingQueries <= 0) return false
+          budget.remainingQueries -= 1
+          return true
+        },
+        availableQueries: () => budget.remainingQueries,
+      })
+    } finally {
+      budget.remainingMs -= Math.ceil(performance.now() - started)
+    }
+  }
+
+  async rankPostgres(scope: ToolScope, goal: SavedRankGoal, budget: RankBudget, signal: AbortSignal): Promise<{ evidence: Evidence; outcome: RankOutcome }> {
+    const id = randomUUID()
+    const started = Date.now()
+    let asset: Asset | undefined
+    let outcome: RankOutcome | undefined
+    try {
+      if (scope.principal.kind !== 'chat') throw new OperationError('精确排行仅在工作台可用')
+      asset = this.asset(scope, goal.assetId, ['postgres'])
+      if (asset.revision !== goal.revision) throw new OperationError('资产配置已变化，请重新选择')
+      checkSignal(signal)
+      const resolved = await this.store.resolveAsset(asset)
+      checkSignal(signal)
+      const { schema, top, tableScope } = goal
+      outcome = await this.readPostgresCounts(scope, resolved, { schema: schema ?? undefined, top, tableScope }, budget, signal)
+      this.asset(scope, goal.assetId, ['postgres'])
+      if (outcome.kind === 'complete') checkSignal(signal)
+    } catch (error) {
+      outcome = { kind: 'incomplete', expected: null, counted: 0, queries: outcome?.queries ?? 0,
+        reason: signal.aborted ? '操作已取消' : publicMessage(error, '连接或读取失败，请核对资产设置') }
+    }
+    const ok = outcome.kind === 'complete'
+    const assetName = asset?.config.name ?? '未授权资产'
+    const durationMs = Date.now() - started
+    const evidence: Evidence = {
+      id, tool: postgresRankTool, assetName, environment: asset?.config.environment ?? null,
+      ok, durationMs, data: { goal, ...outcome },
+    }
+    this.store.audit({ id, source: '聊天', tool: postgresRankTool, assetName, status: ok ? '成功' : '失败', durationMs })
+    return { evidence, outcome }
+  }
+
   async propose(options: {
     scope: ToolScope
     input: unknown
     signal: AbortSignal
     onCard: (card: ApprovalCard) => void
-    onWrite: (id: string, status: WriteStatus, message: string) => void
+    onWrite: (update: ChatUpdate) => void
   }): Promise<WriteResult> {
     const { scope, input, signal, onCard, onWrite } = options
     if (scope.principal.kind !== 'chat') throw new OperationError('此调用来源只能读取')
@@ -134,12 +231,12 @@ export class Tools {
           this.previews.delete(card.id)
         }
         const report: Preview['report'] = (status, message, from) => {
-          this.store.recordApprovalEvent(
+          const update = this.store.recordApprovalEvent(
             { runId, kind: 'write', id: card.id, status, message },
             { id: randomUUID(), source: '桌面审批', tool: invalidateTool.name, assetName: asset.config.name, status, durationMs: 0 },
             from,
           )
-          onWrite(card.id, status, message)
+          if (update) onWrite(update)
         }
         this.previews.set(card.id, { asset, card, lease: heldLease, cleanup, finish, report })
         onCard(card)
